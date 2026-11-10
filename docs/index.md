@@ -38,7 +38,7 @@ IERC20(usdc).approve(address(factory), type(uint256).max);
 option.exercise(amount);   // or exercise() for your whole balance
 ```
 
-Nothing exercises for you. If you do not act before the deadline, the option expires worthless. American options can be exercised any time before the deadline. European options can be exercised only between expiration and the deadline. See [Exercise and redemption](#exercise-and-redemption).
+Nothing exercises for you. If you do not act by the deadline, the option expires worthless. American options can be exercised any time up to and including the deadline. European options can be exercised only between expiration and the deadline. See [Exercise and redemption](#exercise-and-redemption).
 
 **Selling back instead?** Grant the RFQ settlement contract once on the factory: `factory.setPermissions(rfqSettlement, 7)`.
 
@@ -57,7 +57,7 @@ IERC20(weth).approve(address(factory), type(uint256).max);
 factory.setPermissions(rfqSettlement, 7);
 ```
 
-This lets settlement move your option tokens (`TRANSFER`), mint options you haven't pre-minted at the moment of sale (`MINT`), and unwind your short when you buy options back (`BURN`). It can never exercise your options or touch redemptions. See [Permissions and Security](#permissions-and-security) for all six bits.
+This lets settlement move your option tokens (`TRANSFER`), mint options you haven't pre-minted at the moment of sale (`MINT`), and unwind your short when you buy options back (`BURN`). It holds neither `EXERCISE` nor `REDEEM` and cannot move your Receipts. `TRANSFER` is still custody of your options, so grant it only to the real settlement contract. See [Permissions and Security](#permissions-and-security) for all six bits.
 
 **3. Sell.** Request a quote through the RFQ. In one transaction, the sale pulls your collateral, mints the option, and pays you. You now hold Receipt tokens representing your short position.
 
@@ -81,15 +81,20 @@ An option on Greek is a pair of ERC20 tokens. Depositing collateral into the pro
 The **Option** is the long side: the right to pay the strike and take the collateral. The **Receipt** is the short side: the claim on that collateral once the option is exercised or expires. Both are standard ERC20s; transfer, approve, and trade them like any other token. They use the collateral token's decimals, and names come from the option's parameters:
 
 ```
-OPTA-WETH-USDC-3000-2026-06-27     // American call
-OPTE-WETH-USDC-3000-2026-06-27     // European call
-RCT-WETH-USDC-3000-2026-06-27      // Receipt, American
-RCTE-WETH-USDC-3000-2026-06-27     // Receipt, European
+OPTA-C-WETH-USDC-3000-2026-06-27     // American call
+OPTE-C-WETH-USDC-3000-2026-06-27     // European call
+OPTA-P-USDC-WETH-3000-2026-06-27     // American put (collateral first, strike shown per WETH)
+RCT-C-WETH-USDC-3000-2026-06-27      // Receipt, American call
+RCTE-C-WETH-USDC-3000-2026-06-27     // Receipt, European call
 ```
+
+`P` or `C` shows the market's put/call label, which the creator sets and the factory does not check. The name also leaves out the exercise window and the time of day, so two different markets can share a name. Identify a market by its address or `optionKey`, never by its name.
 
 ### Market creation
 
-`Factory.createOption` is get-or-create. The factory keys a market by its collateral, consideration, expiration, strike, put/call label, American/European flavor, and window length. An identical call returns the existing Option without emitting a second `OptionCreated` event. Use `optionKey(params)` and `optionFor(key)` to look up the canonical market without creating it.
+`Factory.createOption` is get-or-create. The factory keys a market by its collateral, consideration, expiration, strike, put/call label, American/European flavor, and window length. An identical call returns the existing Option without emitting a second `OptionCreated` event. Use `optionKey(params)` and `optionFor(key)` to look up the canonical market without creating it. While the factory owner has paused `CREATE`, every creation call reverts, including get-or-create calls for markets that already exist.
+
+`windowSeconds` is taken literally and never moves. `DEFAULT_EXERCISE_WINDOW` (1 hour) is only a suggestion for frontends. On an L2, a sequencer outage or censorship that lasts the whole window leaves holders unable to exercise, and forced inclusion through L1 can take longer than 1 hour.
 
 `createOption2` supports mined CREATE2 addresses. Salts are scoped to the caller, and the Option salt must be mined before the Receipt salt because the Receipt address depends on the resulting Option address. See the [Factory API](#factory) for the strict existing-market behavior and address formula.
 
@@ -104,7 +109,7 @@ option.mint(1e18);   // 1 collateral in → 1 Option + 1 Receipt out
 option.burn(1e18);   // 1 Option + 1 Receipt in → 1 collateral back
 ```
 
-Pair-burning works at any time, including after the exercise deadline. Fee-on-transfer tokens are rejected (`FeeOnTransferNotSupported`); do not use rebasing tokens as collateral.
+Pair-burning has no time gate and works after the exercise deadline; only a `BURN` [pause](#action-pauses) stops it. Fee-on-transfer tokens are rejected (`FeeOnTransferNotSupported`); do not use rebasing tokens as collateral or consideration. If either token pauses or blocklists transfers, every exit that moves it stops, and the protocol has no way to rescue those funds.
 
 #### Automatic minting and burning through permissions
 
@@ -138,7 +143,7 @@ factory.setPermissions(operator, mask);   // overwrite the operator's mask
 factory.addPermissions(operator, mask);   // OR new bits into the existing mask
 ```
 
-Every grant covers every option this factory has created or ever will create; there are no per-market grants. Revoke any grant with `factory.setPermissions(operator, 0)`; every change emits `PermissionsUpdated(owner, operator, mask)`, so grants are monitorable on-chain. Acting on your own position never needs a bit; the bits exist only to authorize *other* addresses.
+Every grant covers every option this factory has created or ever will create; there are no per-market grants. Revoke any grant with `factory.setPermissions(operator, 0)`; every change emits `PermissionsUpdated(owner, operator, mask)`, so grants are monitorable on-chain. Acting on your own position needs no bit. The one use of a grant to your own address is opting into auto-mint (`MINT`) or auto-burn (`BURN`) on transfers you initiate; every other bit only authorizes *other* addresses.
 
 **`TRANSFER` (1).** Treat this exactly like an ERC20 approval. Grant it only to trusted parties such as swap contracts.
 
@@ -181,10 +186,28 @@ Treat protocol permissions with the same care as token approvals. Grant permissi
 
 #### What the protocol cannot do
 
-- **Nothing is upgradeable or pausable.** No proxies anywhere: the Factory deploys the Option and Receipt templates in its own constructor, and there is no setter to swap them. Per-option instances are minimal clones of those templates.
+- **Nothing is upgradeable.** No proxies anywhere: the Factory deploys the Option and Receipt templates in its own constructor, and there is no setter to swap them. Per-option instances are minimal clones of those templates.
 - **An option's economic terms cannot change.** Strike, tokens, expiration, deadline, and flavor are baked into the Receipt clone's bytecode at creation. The redemption fee is separate and mutable.
-- **The owner cannot withdraw holder backing.** The owner can set the default redemption fee for new markets, update a live Receipt's fee up to 1,000 basis points, collect accrued fees, and sweep residual tokens only after `totalSupply() == 0`. The owner cannot alter user permissions, block creation, pause the contracts, or spend anyone's allowance. Factory ownership cannot be renounced.
+- **The owner cannot withdraw holder backing.** The owner can set the default redemption fee for new markets, update a live Receipt's fee up to 1,000 basis points, collect accrued fees, sweep surplus a Receipt holds above what its holders are owed, and [pause individual actions](#action-pauses). Sweeping never touches the collateral and consideration that back outstanding Receipts; it moves donations, accrued fees, and stray tokens. The owner cannot alter user permissions or spend anyone's allowance. Factory ownership cannot be renounced.
 - **No oracle.** There is no price feed, no `settle()`, and no on-chain price comparison anywhere in the contracts; settlement is purely time-gated.
+
+#### Action pauses
+
+The factory owner can pause individual actions across every market the factory has created, existing markets included. A paused action reverts with `ActionPaused(actions)`. Read the current mask with `factory.pausedActions()`; every change emits `PauseUpdated(mask)`.
+
+| Flag | Bit | What it stops |
+|---|---:|---|
+| `MINT` | 1 | Minting, including auto-mint inside a transfer |
+| `EXERCISE` | 2 | Exercise, including keeper batches |
+| `REDEEM` | 4 | Receipt redemption, including `redeemFor` batches |
+| `BURN` | 8 | Pair-burning, including auto-burn inside a transfer |
+| `TRANSFER` | 16 | Option and Receipt transfers |
+| `CREATE` | 32 | Every market-creation call |
+| `EXPIRE` | 64 | `Option.expire` |
+
+Each flag stops only its own action. A transfer that needs a paused auto-mint or auto-burn leg reverts as a whole instead of skipping that leg. Approvals, permission grants and revocations, fee collection, sweeps, and ownership are never paused. The one exception is a sweep of a Receipt's own tokens, which is a Receipt transfer and stops while `TRANSFER` is paused.
+
+**A pause never extends a deadline.** Expiration and the exercise deadline stay fixed. If `EXERCISE` is paused across the deadline, holders lose the right to exercise. A paused `REDEEM` or `BURN` blocks that exit until it is lifted, and a paused `TRANSFER` stops both sides from selling. This is a trust assumption on the factory owner: it cannot take holder backing, but it can suspend every exit.
 
 #### Your risk with zero grants
 
@@ -192,7 +215,7 @@ If all you ever do is `token.approve(factory, X)`, no third party can move anyth
 
 #### Grants that can put funds at risk
 
-- **`EXERCISE` to the wrong party.** The grantee can exercise your in-the-money options at any time: they pay the strike, they receive the collateral, and you get nothing on-chain. Grant it only to a keeper that provably settles your share back to you.
+- **`EXERCISE` to the wrong party.** The grantee can exercise your in-the-money options whenever exercise is open: they pay the strike, they receive the collateral, and you get nothing on-chain. Grant it only to a keeper that provably settles your share back to you.
 - **`MINT` to the wrong party.** `token.approve(factory, X)` plus a `MINT` grant equals `token.approve(grantee, X)`: the grantee can open shorts against your entire factory allowance, in any market, at any strike. Combined with an ordinary ERC20 allowance on the option token, they can also transfer more options than you hold and leave you with a naked short.
 - **`TRANSFER` to the wrong party.** Full custody of your long positions: the grantee can move your options to itself and exercise them as its own. This is not weaker than `EXERCISE`; it reaches the same value in two steps.
 - **`TRANSFER_RECEIPT` to the wrong party.** Full custody of your short positions: the grantee can move your Receipts to itself and redeem the settlement claim as its own.
@@ -205,7 +228,7 @@ If all you ever do is `token.approve(factory, X)`, no third party can move anyth
 - **A keeper batch-calls `redeemFor` with your address in the list.** If you never granted `REDEEM`, you are skipped. If you did, the payout still lands in your wallet; the keeper cannot redirect a single token.
 - **The factory holds an unlimited allowance from you.** Only Receipt contracts the factory itself deployed can pull it, and only inside your own (or your grantee's) calls. The factory owner has no path to it.
 - **A site shows you an unfamiliar option token.** Verify it on-chain: `factory.receipts(option.receipt()) && Receipt(option.receipt()).option() == option`. True means the factory deployed the pair and its terms are fixed in bytecode.
-- **Another holder exercises and takes collateral out of the pool.** Exercise pays the strike in at the same rate, so every Receipt stays backed 1:1 by collateral plus consideration; a writer is always owed full value at redemption.
+- **Another holder exercises and takes collateral out of the pool.** Exercise pays the strike in at the same rate, so every Receipt stays backed 1:1 by collateral plus consideration; a writer is always owed full value at redemption, less the redemption fee.
 
 #### Audit
 
@@ -233,6 +256,8 @@ option.exercise(1e18);   // burn 1 Option, pay 1 × strike, receive 1 collateral
 ```solidity
 receipt.redeem();   // or redeem(amount)
 ```
+
+Exercise, redemption, and pair-burning revert while the factory owner has paused them; see [Action pauses](#action-pauses).
 
 Redemption is first-come-first-served, not pro rata. Each Receipt stores its own mutable `feeBps`, initialized from the factory default when the market is created. The factory owner can change it without a timelock, up to 1,000 basis points. The fee applies to each nonzero redemption payout and rounds up to a whole raw token unit. Anyone may call `collectFees(token)`, but accrued fees always go to the current factory owner. Exercise and pair-burning remain fee-free.
 
@@ -276,8 +301,8 @@ The active Ethereum and BNB Smart Chain deployments use the same frozen contract
 
 | Network            | Chain ID | Factory | Deployment block |
 |--------------------|---------:|---------|-----------------:|
-| Ethereum (Mainnet) | 1        | `0x9999999999995aa18A8944e311ce792a9b90A8b1` | 25,911,928 |
-| BNB Smart Chain    | 56       | `0x9999999999995aa18A8944e311ce792a9b90A8b1` | 120,154,298 |
+| Ethereum (Mainnet) | 1        | `0x9999999999906A9a5B3CFB1151Ac6812B3042191` | 26,253,337 |
+| BNB Smart Chain    | 56       | `0x9999999999906A9a5B3CFB1151Ac6812B3042191` | 129,267,353 |
 
 Every option ever created is discoverable on-chain through the factory's `OptionCreated` event; see the [API Reference](#api-reference).
 
@@ -441,13 +466,15 @@ function name() public view override(ERC20, IOption) returns (string memory);
 
 - Returns `string memory`
 
-ERC20 name in the form `OPT[E/A]-<coll>-<cons>-<strike>-<YYYY-MM-DD>`. The `OPTE-`
+ERC20 name in the form `OPT[E/A]-<P|C>-<coll>-<cons>-<strike>-<YYYY-MM-DD>`. The `OPTE-`
 prefix flags European options, `OPTA-` American, and the date is the UTC day of
 `expirationDate`, not of `exerciseDeadline`. For puts the displayed strike is the
 human-readable form (`1e36 / strike`), not the stored inverse. If either token
 implements ERC-8056/BEP-677 scaled UI amounts, the displayed strike uses its current
-UI multiplier; tokens without that interface use 1x. The name carries no put/call
-marker, so read `isPut` / `details`, never the name, to distinguish the markets.
+UI multiplier; tokens without that interface use 1x. `P` / `C` renders the
+creator-set `isPut` label, which the Factory does not check against the token order or
+strike, and the name omits the exercise window and time of day. Identify markets by
+address or `IFactory.optionKey`, not by name.
 
 For puts the displayed strike is inverted back (`1e36 / strike`) to the human form,
 guarded on `strike() > 0` so a zero strike renders as `0` rather than dividing by zero.
@@ -543,9 +570,10 @@ function transfer(address to, uint256 amount) public override(ERC20, IOption) no
 
 ERC20 transfer override; runs the auto-mint / auto-burn hooks, so this is NOT a plain
 ERC-20 transfer: it may mint against the caller's collateral or net options out at the
-receiver. Not gated on the clock; the long token circulates forever, including past
-`exerciseDeadline`, so holders can always sell to keepers or to shorts unwinding via
-pair `burn`. Auto-mint fires on `Perm.MINT` in `permissions(from, msg.sender)`;
+receiver. Not gated on the clock; the long token circulates past `exerciseDeadline`,
+so holders can sell to keepers or to shorts unwinding via pair `burn`. Reverts
+`IFactory.ActionPaused` while `TRANSFER` is paused, or while `MINT` / `BURN` is paused
+and the auto-mint / auto-burn leg fires. Auto-mint fires on `Perm.MINT` in `permissions(from, msg.sender)`;
 auto-burn on `Perm.BURN` in `permissions(to, msg.sender)`; the receiver's grant to
 the initiator, NOT the sender's row. The two are not symmetric. An `amount` above
 `from`'s balance reverts `ERC20InsufficientBalance` without the MINT bit; with it, the
@@ -563,8 +591,9 @@ inbound transfer rather than assume `balanceAfter - balanceBefore == amount`. Se
 `IReceipt.redeemFor` for the full reasoning.
 
 Always returns `true` or reverts. Not gated on the clock; the long token circulates
-forever, including past `exerciseDeadline`, so holders can always sell to keepers or
-to shorts unwinding via pair burn. See [_settledTransfer](#option) for the two hook legs.
+past `exerciseDeadline`, so holders can sell to keepers or to shorts unwinding via pair
+burn. Reverts `IFactory.ActionPaused` while `TRANSFER` is paused. See [_settledTransfer](#option)
+for the two hook legs.
 
 ---
 
@@ -580,7 +609,7 @@ function transferFrom(address from, address to, uint256 amount) public override(
 - Returns `bool`: Always `true`; every failure reverts.
 
 ERC20 transferFrom override; same hooks (and the same balance-delta caveat) as
-`transfer`, likewise open forever. The ERC20 allowance is skipped entirely when
+`transfer`, with the same pause checks. The ERC20 allowance is skipped entirely when
 `msg.sender` is `from` itself (unlike vanilla OZ ERC20, which would spend a
 self-approval) or holds `Perm.TRANSFER` in `from`'s factory permission mask (a
 blanket approval across every option this factory has created or will create);
@@ -589,7 +618,8 @@ otherwise it is spent as usual.
 Skips `_spendAllowance` when [notAuthorized](#option) says it may; i.e. when `msg.sender` is
 `from` itself, or holds `Perm.TRANSFER` in `from`'s factory permission mask. Otherwise the
 ordinary per-option ERC-20 allowance is spent. Then runs the same
-[_settledTransfer](#option) hook as [transfer](#option), and is likewise open forever.
+[_settledTransfer](#option) hook as [transfer](#option), with the same lack of a time gate and the same
+pause checks.
 Note the asymmetry with the hook: `Perm.TRANSFER` decides who may move the tokens,
 while the hook's two legs key on `Perm.MINT` in `from`'s row and `Perm.BURN` in `to`'s
 row. Holding TRANSFER alone reaches neither leg.
@@ -644,8 +674,8 @@ function exerciseFor(address holder, uint256 amount) public canExercise nonReent
 **Dangerous keeper path.** Burn `amount` of `holder`'s Options; the caller pays the
 consideration AND receives the collateral. The holder gets nothing on-chain. Use this
 only when (a) the caller is a contract that will deliver the holder's economic surplus
-off-band (e.g. a flash-loan router that sells the collateral, repays the flash loan
-with the consideration cost, and pays the holder the spread), or (b) the holder
+off-band (e.g. a keeper that pays the strike from its own balance and pays the holder
+at least a spread the holder set on-chain; see `Option.exerciseFor`), or (b) the holder
 explicitly intends to gift the exercise value to the caller.
 Authorisation: the caller must be `holder` themselves or hold `Perm.EXERCISE` in the
 holder's factory permission mask. **Granting EXERCISE to a non-trusted operator is
@@ -660,19 +690,6 @@ on a zero `amount`, `Unauthorized` without the grant, and `ERC20InsufficientBala
 if `holder` does not hold `amount`; this path never partially fills. The
 consideration pull reverts with the consideration token's own allowance/balance
 error or `IFactory.FeeOnTransferNotSupported`. Emits `Exercise`.
-
-**NOT PRODUCTION READY:** This pseudocode omits required checks and must not be
-deployed as written. Example of `IOption`'s legitimate-use case (a): a flash-loan
-keeper that pays the holder the ITM spread. Illustrative: imports, the `lender` /
-`dex` addresses and the
-`SlippageExceeded` declaration are elided, and a real keeper must also check
-`msg.sender == lender` in `onFlashLoan`.
-
-Step 6 is the whole guarantee, and nothing in this contract enforces it. A keeper
-that simply omits it keeps the entire ITM value and the holder has no on-chain
-recourse; a revert there would at least undo the exercise. That is why
-`Perm.EXERCISE` must only ever be granted to a deployed, audited contract whose code
-you have read, never to an EOA and never to an upgradeable proxy you do not control.
 
 ---
 
@@ -714,12 +731,13 @@ function burn(uint256 amount) public;
 - `amount` `uint256`: Collateral-denominated amount to burn from each side.
 
 Pair-burn matched Option + Receipt to recover collateral. Shorthand for
-`burn(msg.sender, amount)`. Available at any time; pair-burn nets both sides 1:1 so
+`burn(msg.sender, amount)`. No time gate; pair-burn nets both sides 1:1 so
 it needs neither the exercise window nor the clock: it stays open past
 `expirationDate` and past `exerciseDeadline`, alongside `IReceipt.redeem` /
 `IReceipt.redeemFor` as a post-window short-side exit. The caller must hold at least
 `amount` of BOTH sides; `amount` of each is burned and `amount` of collateral is
-returned, with no fee. Reverts `ZeroValue` on a zero `amount` and
+returned, with no fee. Reverts `IFactory.ActionPaused` while `BURN` is paused,
+`ZeroValue` on a zero `amount`, and
 `ERC20InsufficientBalance` (raised on the Option first, then the Receipt) when
 either side is short. Emits `PairBurned` from this Option; the paired Receipt emits
 nothing.
@@ -740,7 +758,8 @@ function burn(address account, uint256 amount) public nonReentrant nonZero(amoun
 - `amount` `uint256`: Collateral-denominated amount to burn from each side.
 
 Pair-burn `amount` of `account`'s matched Option + Receipt; collateral returns to
-`account`. No timing gate; valid at any timestamp, before and after expiry. Caller
+`account`. No timing gate; valid at any timestamp, before and after expiry, while
+`BURN` is not paused. Caller
 must be `account` or hold `Perm.BURN` in `account`'s factory permission mask, else
 `Unauthorized`. Trigger-only grant; the recovered collateral always goes to
 `account`, never to the caller, so a BURN operator can unwind a holder's matched
@@ -853,16 +872,17 @@ Keyed by token address; only `collateral` and `consideration` are ever populated
 two legs of redeem). The fee is NOT transferred on each redeem; it accrues here (a
 cheap SSTORE instead of a per-redeem ERC20 transfer) and is paid out in one shot via
 [collectFees](#receipt). Always pure surplus above the backing the remaining receipts require, so
-collecting can never short the redemption pool. The tallied amount (floor included) is
-physically held here, so it is the fee term of the solvency identity
+collecting can never short the redemption pool. Before any fee sweep, the tallied amount
+is physically held here, so it is the fee term of the solvency identity
 `collateral.balanceOf(this) == totalSupply() - consBacked + feeAccrued[collateral]`
-(plus any donation); only [sweep](#receipt), at zero supply, drains it, capping the tally at the
-1-wei floor.
-Gas: [collectFees](#receipt) leaves 1 wei behind rather than zeroing, so once the first accrual
+(plus any donation). [sweep](#receipt) can remove donations and accrued fees while supply is live,
+but always leaves the backing required by Receipt holders. When it clears accrued fees,
+it leaves a 1-wei floor in both the tally and token balance rather than zeroing the slot.
+Gas: [collectFees](#receipt) leaves the tally at 1 rather than zeroing it, so once the first accrual
 has paid the one-time zero→non-zero SSTORE (~22k), the slot stays non-zero for the
 option's life and every later accrual is a ~5k non-zero→non-zero write; even right
-after a collect. Real pending fee for a token is therefore `feeAccrued[token] - 1`
-once the floor is set (the stranded 1 wei is recovered by [sweep](#receipt) at end of life).
+after a collect or sweep. Real pending fee for a token is therefore
+`feeAccrued[token] - 1` once the floor is set.
 
 ---
 
@@ -1045,14 +1065,15 @@ function name() public view override(ERC20, IReceipt) returns (string memory);
 
 - Returns `string memory`
 
-ERC20 name in the form `RCT[E]-<coll>-<cons>-<strike>-<YYYY-MM-DD>`. The `RCTE-`
+ERC20 name in the form `RCT[E]-<P|C>-<coll>-<cons>-<strike>-<YYYY-MM-DD>`. The `RCTE-`
 prefix flags European options, `RCT-` American; note this differs from
 `IOption.name`, which spells its flavours `OPTE-` / `OPTA-`. For puts the displayed
 strike is the human-readable form (`1e36 / strike`), not the stored inverse. If either
 token implements ERC-8056/BEP-677 scaled UI amounts, the displayed strike uses its
-current UI multiplier; tokens without that interface use 1x. The name carries no
-put/call marker, so read `isPut` (or `IOption.details`), never the name, to distinguish
-the markets.
+current UI multiplier; tokens without that interface use 1x. `P` / `C` renders the
+creator-set `isPut` label, which the Factory does not check against the token order or
+strike, and the name omits the exercise window and time of day. Identify markets by
+address or `IFactory.optionKey`, not by name.
 
 For puts the displayed strike is inverted back (`1e36 / strike`) to the human form.
 `strike` is non-zero for every option `Factory` can create, so the division is safe.
@@ -1101,8 +1122,8 @@ ERC20 transferFrom override. The per-option ERC-20 allowance is skipped entirely
 permission mask; a blanket approval over the owner's receipts across every option
 this factory has created or will create; otherwise the allowance is spent as usual.
 The short-side mirror of `IOption.transferFrom`'s `Perm.TRANSFER` skip, minus the
-hooks: no auto-mint / auto-burn leg and no deadline gate; a plain balance move, open
-forever. Moving receipts moves the settlement claim itself (`redeem` pays the
+hooks: no auto-mint / auto-burn leg and no deadline gate; a plain balance move,
+stopped only while `TRANSFER` is paused (`IFactory.ActionPaused`). Moving receipts moves the settlement claim itself (`redeem` pays the
 *holder*), which is why the bit is custody-grade; see `Perm`.
 
 Skips `_spendAllowance` when [notAuthorized](#receipt) says it may; i.e. when `msg.sender` is
@@ -1111,7 +1132,7 @@ blanket approval over the owner's receipts across every option this factory has 
 or will create). Otherwise the ordinary per-option ERC-20 allowance is spent. This is
 the short-side mirror of `Option.transferFrom`'s `Perm.TRANSFER` skip, minus the hooks:
 there is no auto-mint / auto-burn leg here and no deadline gate; a plain balance move,
-open forever. Note that moving receipts moves the settlement claim itself (redeem pays
+stopped only while `TRANSFER` is paused. Note that moving receipts moves the settlement claim itself (redeem pays
 the *holder*), which is why the bit is custody-grade; see `Perm`.
 
 ---
@@ -1166,8 +1187,9 @@ not principal. European options are structurally immune: minting stops at
 never overlap.
 This is the cons-first FCFS design, documented rather than fixed, and it is the
 residual risk of writing American on this protocol. There is no on-chain mitigation.
-Writers who want a guaranteed exit should hold (or buy back) the matching longs and
-pair-burn (`IOption.burn`), which is never queued; writers who manage a position
+Writers who want an exit that does not depend on redemption order should hold (or buy
+back) the matching longs and pair-burn (`IOption.burn`), which is never queued but can
+be paused like every other action; writers who manage a position
 should monitor `consBacked` and `IOption.Exercise` and treat a pre-expiry assignment
 as final only once their own redeem has settled.
 
@@ -1199,15 +1221,15 @@ gas floor. Call once per token (`collateral` and `consideration`); per-token so 
 token's transfer reverting can never strand the other's fee. Permissionless; funds
 always go to the factory owner regardless of caller, so a keeper can poke it but no one
 can redirect the fee. `token`s other than the pair's two are a harmless no-op (they
-never accrue). Unlike `sweep`, callable at any time: accrued fees are pure surplus,
-never part of the backing the outstanding receipts require. Paid to `factory.owner()`
+never accrue). Accrued fees are pure surplus, never part of the backing the outstanding
+receipts require. Paid to `factory.owner()`
 at call time; the factory cannot be renounced, so there is always a payee.
 
 Per-token so one token's transfer reverting (e.g. a paused/blocklisting leg) can never
 strand the other's accrued fee. `token` is arbitrary but harmless: only `collateral` and
 `consideration` ever carry a non-zero `feeAccrued`, so any other token is a no-op on the
-virgin-slot guard below; no foreign slot is initialised. Leaving 1 wei behind rather than
-zeroing keeps the slot non-zero so future accruals stay ~5k, not ~22k.
+virgin-slot guard below; no foreign slot is initialised. Leaving the tally at 1 rather
+than zeroing keeps the slot non-zero so future accruals stay ~5k, not ~22k.
 
 ---
 
@@ -1217,23 +1239,26 @@ zeroing keeps the slot non-zero so future accruals stay ~5k, not ~22k.
 function sweep(address token, address to) external nonReentrant;
 ```
 
-- `token` `address`: ERC20 to drain. Typically the option's collateral or consideration, but any token is accepted; a `token` this contract holds none of is a no-op (no event).
+- `token` `address`: ERC20 to sweep.
 - `to` `address`: Recipient of the swept balance. Chosen by the factory owner; must be non-zero.
 
-Factory-owner dust drain; sweeps this Receipt's whole residual `token` balance to
-`to`, only once every receipt has been burned. Checks run in this order: reverts
-`UnauthorizedCaller` for anyone but the factory owner, then `ZeroValue` for a zero
-`to`, then `OutstandingReceipts` while `totalSupply() != 0`. It can therefore never
-short a live redemption pool; it strictly cleans up rounding residue,
-post-redemption donations, or stray ERC20s sent here by accident. Any uncollected
-redeem fee for `token` leaves with the swept balance (to `to`, without a `Fee`
-event) and `feeAccrued` for it is reset to the 1-wei floor. `FeeCleared` reports the
-cleared amount; call `collectFees` first to pay the fee to the factory owner instead.
+Factory-owner surplus drain. Collateral and consideration move only above the holder
+backing required by `totalSupply` and `consBacked`; accrued fees are surplus and may
+leave in the same transfer. A foreign token has no holder claim, so its whole balance
+may move. When accrued fees leave, `feeAccrued` is capped at the 1-wei floor and
+`FeeCleared` reports the fee portion excluding that floor. `Swept` reports a positive
+non-fee portion and is omitted when that portion is zero. The emitted amounts sum to the
+single ERC20 transfer. The 1-wei fee floor remains in both storage and the token balance.
+The reserve is matched by token address, so tokens that share or alias another token's
+balance ledger are unsupported: sweeping such an address can move the backing of the
+pair token it aliases. Call `collectFees` first to route fees to the factory owner
+instead. A zero sweepable balance is a no-op with no event.
 
-`totalSupply() == 0` is the whole guarantee, and it is stronger than it looks: the
-solvency identity makes `consBacked <= totalSupply()`, so an empty supply also means
-nothing is cons-backed and no holder has a claim on either pool. Everything left is
-unowned.
+The solvency identities prove the holder backing reserved for the pair's two tokens.
+Accrued fees above their 1-wei gas floor and donations are surplus above that
+backing. Foreign tokens carry no holder claim and are fully sweepable at any time.
+The reserve is computed per token address, so a second address over the same
+balance ledger as a pair token is not reserved; such tokens are unsupported.
 Two consequences worth planning for. First, this is the one path that moves a token
 other than the pair's own two, and it reports the move as `Swept`; see that event.
 Second, the authority is the factory owner *at call time*, so transferring factory
@@ -1303,12 +1328,12 @@ Creates options, routes token pulls, stores permissions, and sets the new-market
 ##### DEFAULT_EXERCISE_WINDOW
 
 ```solidity
-uint40 public constant DEFAULT_EXERCISE_WINDOW = 8 hours
+uint40 public constant DEFAULT_EXERCISE_WINDOW = 1 hours
 ```
 
 Informational suggested-default window length (frontend convenience). The contract
 does NOT consult this; `CreateParams.windowSeconds` is always taken literally.
-Exposed so frontends can read a canonical "8 hours" without hardcoding it.
+Exposed so frontends can read the recommended 1 hour without hardcoding it.
 
 ---
 
@@ -1354,6 +1379,18 @@ to `owner` via `IReceipt.collectFees`. Capped at 1000 (10%) by `setFee`.
 
 ---
 
+##### pausedActions
+
+```solidity
+uint256 public pausedActions
+```
+
+Global `Pause` bitmask, initially zero. Applies to all markets from this Factory.
+Bits are MINT (1), EXERCISE (2), REDEEM (4), BURN (8), TRANSFER (16), CREATE (32),
+EXPIRE (64); `Pause.ALL` is 127. These are independent of the `Perm` flags.
+
+---
+
 ##### owner()
 
 ```solidity
@@ -1364,8 +1401,9 @@ function owner() public view override(Ownable, IFactory) returns (address);
 
 The `Ownable` owner. Its reach into the protocol: `setFee` (≤ 10 %, used as the
 default during market initialization; `IReceipt.setFee` can reprice a live market),
-`IReceipt.sweep` (gated on `totalSupply() == 0`) and receiving `IReceipt.collectFees`.
-It cannot withdraw holder backing. `renounceOwnership` is disabled
+`IReceipt.sweep` (limited to surplus above holder backing) and receiving
+`IReceipt.collectFees`. It also controls `pause` / `unpause` across every market and
+can suspend exits. It cannot withdraw holder backing. `renounceOwnership` is disabled
 (`OwnershipNotRenounceable`) because an ownerless factory would strand every accrued
 fee and sweepable balance in every Receipt it ever created.
 
@@ -1397,6 +1435,19 @@ distinct option market).
 
 `public pure` so off-chain callers and tests can compute the key and look up
 `optionFor` without a creation tx.
+
+---
+
+##### checkNotPaused(uint256 actions)
+
+```solidity
+function checkNotPaused(uint256 actions) public view;
+```
+
+- `actions` `uint256`: Action bits to check. Bits absent from `pausedActions` have no effect.
+
+Revert `ActionPaused` if any supplied action is paused. Shared read-only gate used
+by the Factory and its Option/Receipt contracts; returns normally otherwise.
 
 ---
 
@@ -1629,6 +1680,52 @@ that event as a revoke.
 
 ---
 
+##### pause(uint256 mask)
+
+```solidity
+function pause(uint256 mask) external onlyOwner;
+```
+
+- `mask` `uint256`: `Pause` bits to add, combined with `|`.
+
+Add `mask` to the paused actions. Factory-owner-only; previous paused bits remain set.
+Reverts `InvalidValue` for bits outside `Pause.ALL`. Zero is an emitting no-op.
+MINT/BURN include transfer-time automation: a transfer that needs a paused leg
+reverts atomically instead of skipping that leg. TRANSFER covers both token sides
+but does not stop minting, exercise, pair-burn or redemption on its own.
+CREATE also blocks get-or-create calls for existing markets. Empty creation batches
+and redemption batches with no eligible holders can still succeed without an action.
+Approvals, permission revocation, fees, sweep and ownership are never paused, except
+that sweeping a Receipt's own tokens is a Receipt transfer and follows `TRANSFER`.
+This gives the owner authority to suspend holder exits. Pausing does NOT extend
+expiration or exercise deadlines: an exercise pause can outlast a holder's rights,
+while redemption remains possible if its own bit is clear and its time gates pass.
+
+---
+
+##### unpause(uint256 mask)
+
+```solidity
+function unpause(uint256 mask) public onlyOwner;
+```
+
+- `mask` `uint256`: `Pause` bits to clear.
+
+Clear only the supplied paused actions. Factory-owner-only, with the same mask
+validation and event as `pause`. Other paused bits remain set; zero is a no-op.
+
+---
+
+##### unpause()
+
+```solidity
+function unpause() external;
+```
+
+Clear every paused action. Factory-owner-only; emits `PauseUpdated` with zero.
+
+---
+
 ##### setFee(uint64 bps)
 
 ```solidity
@@ -1664,5 +1761,22 @@ uint256 constant ALL      = 63;     // validity bound, not a recommended grant
 - `REDEEM`: `Receipt.redeemFor(holders)`; payout always to the holder.
 - `EXERCISE`: `Option.exerciseFor`; the caller pays the strike and receives the collateral.
 - `TRANSFER_RECEIPT`: `Receipt.transferFrom` without a per-Receipt ERC20 allowance.
+
+### Pause
+
+Action flags for `Factory.pause` / `Factory.unpause`, from `contracts/Permissions.sol`. They apply to every market the Factory created, existing ones included, and are independent of `Perm`. Masks with bits outside `ALL` revert `InvalidValue`; a paused action reverts `ActionPaused(actions)`.
+
+```solidity
+uint256 constant MINT     = 1 << 0; // 1,  mint, including transfer-time auto-mint
+uint256 constant EXERCISE = 1 << 1; // 2,  exercise, including keeper batches
+uint256 constant REDEEM   = 1 << 2; // 4,  redeem, including keeper batches
+uint256 constant BURN     = 1 << 3; // 8,  pair-burn, including transfer-time auto-burn
+uint256 constant TRANSFER = 1 << 4; // 16, Option and Receipt ERC20 transfers
+uint256 constant CREATE   = 1 << 5; // 32, every Factory creation entry point
+uint256 constant EXPIRE   = 1 << 6; // 64, self-service destruction of expired longs
+uint256 constant ALL      = 127;
+```
+
+Approvals, permission changes, fee collection, sweeps and ownership are never paused, except that sweeping a Receipt's own tokens is a Receipt transfer and follows `TRANSFER`. A pause never extends an expiration or exercise deadline.
 
 {/* API:END */}

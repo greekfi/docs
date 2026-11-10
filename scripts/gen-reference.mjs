@@ -12,7 +12,8 @@ import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..", "..");
-const SRC = path.join(ROOT, "foundry", "docs", "src", "contracts");
+// FOUNDRY_DIR points at a contracts checkout other than the sibling `foundry/` (e.g. a release tag).
+const SRC = path.join(process.env.FOUNDRY_DIR ?? path.join(ROOT, "foundry"), "docs", "src", "contracts");
 // The docs are one long page; the generated reference is spliced into it between
 // the API:BEGIN / API:END markers.
 const OUT_FILE = path.join(ROOT, "docs", "docs", "index.md");
@@ -351,6 +352,27 @@ async function main() {
     "- `REDEEM`: `Receipt.redeemFor(holders)`; payout always to the holder.",
     "- `EXERCISE`: `Option.exerciseFor`; the caller pays the strike and receives the collateral.",
     "- `TRANSFER_RECEIPT`: `Receipt.transferFrom` without a per-Receipt ERC20 allowance.",
+    "",
+  );
+
+  // Pause's constants are `internal` too; same treatment, from the same file.
+  chunks.push(
+    "### Pause",
+    "",
+    "Action flags for `Factory.pause` / `Factory.unpause`, from `contracts/Permissions.sol`. They apply to every market the Factory created, existing ones included, and are independent of `Perm`. Masks with bits outside `ALL` revert `InvalidValue`; a paused action reverts `ActionPaused(actions)`.",
+    "",
+    "```solidity",
+    "uint256 constant MINT     = 1 << 0; // 1,  mint, including transfer-time auto-mint",
+    "uint256 constant EXERCISE = 1 << 1; // 2,  exercise, including keeper batches",
+    "uint256 constant REDEEM   = 1 << 2; // 4,  redeem, including keeper batches",
+    "uint256 constant BURN     = 1 << 3; // 8,  pair-burn, including transfer-time auto-burn",
+    "uint256 constant TRANSFER = 1 << 4; // 16, Option and Receipt ERC20 transfers",
+    "uint256 constant CREATE   = 1 << 5; // 32, every Factory creation entry point",
+    "uint256 constant EXPIRE   = 1 << 6; // 64, self-service destruction of expired longs",
+    "uint256 constant ALL      = 127;",
+    "```",
+    "",
+    "Approvals, permission changes, fee collection, sweeps and ownership are never paused, except that sweeping a Receipt's own tokens is a Receipt transfer and follows `TRANSFER`. A pause never extends an expiration or exercise deadline.",
     "",
   );
 
