@@ -12,7 +12,7 @@ Every option is fully collateralized, supports pairs of standard ERC20 tokens at
 
 - **[Setup](#setup).** Follow the holder or writer path from start to finish.
 - **[How it works](#how-it-works).** Understand the tokens, permissions, exercise, and redemption.
-- **[Deployed addresses](#deployed-addresses).** Find the factory on each supported chain.
+- **[Deployed addresses](#deployed-addresses).** Find the factory and the chains it is live on.
 - **[API reference](#api-reference).** Read the contract interface generated from the contracts.
 
 ## Setup
@@ -297,12 +297,21 @@ The user-facing strike remains $3,000 per WETH. Only the contract's stored ratio
 
 ## Deployed addresses
 
-The active Ethereum and BNB Smart Chain deployments use the same frozen contract source and Factory address. This is the contract you approve and grant permissions on. Older factories remain on-chain but are not active targets.
+The contract addresses are the same on every EVM chain. The Factory is the contract you approve and grant permissions on.
 
-| Network            | Chain ID | Factory | Deployment block |
-|--------------------|---------:|---------|-----------------:|
-| Ethereum (Mainnet) | 1        | `0x9999999999906A9a5B3CFB1151Ac6812B3042191` | 26,253,337 |
-| BNB Smart Chain    | 56       | `0x9999999999906A9a5B3CFB1151Ac6812B3042191` | 129,267,353 |
+| Contract         | Address |
+|------------------|---------|
+| Factory          | `0x9999999999906A9a5B3CFB1151Ac6812B3042191` |
+| Option template  | `0xa6a7d12e78F73937150ee7f0aB538fC2f1F616af` |
+| Receipt template | `0xA04A131Ac588a92C3702f8B232F9915fdAba829D` |
+
+Greek is live on three chains for now, with more chains coming:
+
+| Network            | Chain ID | Deployment block |
+|--------------------|---------:|-----------------:|
+| Ethereum (Mainnet) | 1        | 26,253,337 |
+| Base               | 8453     | 52,972,103 |
+| Hemi               | 43111    | 5,572,294 |
 
 Every option ever created is discoverable on-chain through the factory's `OptionCreated` event; see the [API Reference](#api-reference).
 
